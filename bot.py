@@ -24,7 +24,7 @@ import requests
 from cryptography.fernet import Fernet
 
 API = "https://backend.composio.dev/api/v3.1"
-KEY = os.environ["COMPOSIO_API_KEY"]
+KEY = os.environ["COMPOSIO_API_KEY"].strip()
 USERNAME = os.environ.get("IG_USERNAME", "oxitocinafx2.0")
 DRY = os.environ.get("DRY_RUN") == "1"
 APP_URL = "https://bit.ly/oxitocinafx-app"
@@ -106,6 +106,19 @@ def hid(x):  # id de comentario/mensaje -> hash corto (para "ya visto")
 # ---------- Composio ----------
 S = requests.Session()
 S.headers.update({"x-api-key": KEY, "Content-Type": "application/json"})
+
+
+def pick_auth():
+    """La clave de proyecto va en x-api-key; la de usuario, en x-user-api-key."""
+    for h in ("x-api-key", "x-user-api-key"):
+        S.headers.pop("x-api-key", None); S.headers.pop("x-user-api-key", None)
+        S.headers[h] = KEY
+        r = S.get(API + "/connected_accounts", params={"toolkit_slugs": "instagram", "limit": 1}, timeout=60)
+        print("auth", h, "->", r.status_code)
+        if r.status_code < 400:
+            return
+    sys.exit("Composio rechaza la clave (401). Revisa que sea la API key del proyecto donde está conectada " + USERNAME
+             + f" (largo recibido: {len(KEY)} caracteres, empieza con '{KEY[:3]}').")
 
 
 def proxy(method, endpoint, body=None, query=None, account=None):
@@ -297,6 +310,7 @@ def prune(st):
 
 def main():
     global ACCOUNT
+    pick_auth()
     st = load_state()
     baseline = st is None
     st = st or {"seen": {}, "users": {}, "stats": {}, "last_run": NOW}
