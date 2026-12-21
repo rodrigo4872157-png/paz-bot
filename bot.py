@@ -1,7 +1,7 @@
 """Bot de PAZ para @oxitocinafx2.0 (reemplaza a LinktoDM en la cuarta cuenta).
 
 Corre cada 10 min en GitHub Actions. Usa la conexión de Instagram de Composio
-(clave COMPOSIO_API_KEY como secreto del repo). El estado va cifrado en state.enc
+(clave ck_ de Composio Connect en COMPOSIO_API_KEY como secreto del repo). El estado va cifrado en state.enc
 con una clave derivada de COMPOSIO_API_KEY: el repo es público y no guarda datos
 personales legibles.
 
@@ -23,7 +23,6 @@ from datetime import datetime, timezone
 import requests
 from cryptography.fernet import Fernet
 
-API = "https://backend.composio.dev/api/v3.1"
 KEY = os.environ["COMPOSIO_API_KEY"].strip()
 USERNAME = os.environ.get("IG_USERNAME", "oxitocinafx2.0")
 DRY = os.environ.get("DRY_RUN") == "1"
@@ -103,53 +102,82 @@ def hid(x):  # id de comentario/mensaje -> hash corto (para "ya visto")
     return hashlib.sha256(str(x).encode()).hexdigest()[:16]
 
 
-# ---------- Composio ----------
+# ---------- Composio (MCP con clave ck_) ----------
+MCP_URL = "https://connect.composio.dev/mcp"
 S = requests.Session()
-S.headers.update({"x-api-key": KEY, "Content-Type": "application/json"})
+S.headers.update({"x-consumer-api-key": KEY, "Content-Type": "application/json",
+                  "Accept": "application/json, text/event-stream"})
+_rid = [0]
+
+
+def _rpc(method, params=None, notify=False):
+    msg = {"jsonrpc": "2.0", "method": method}
+    if params is not None:
+        msg["params"] = params
+    if not notify:
+        _rid[0] += 1
+        msg["id"] = _rid[0]
+    r = S.post(MCP_URL, json=msg, timeout=90)
+    if r.status_code in (401, 403):
+        sys.exit(f"Composio rechaza la clave ({r.status_code}). Largo recibido: {len(KEY)}, empieza con '{KEY[:3]}'.")
+    if r.status_code >= 400:
+        raise RuntimeError(f"mcp {method} {r.status_code}: {r.text[:300]}")
+    if "mcp-session-id" in r.headers:
+        S.headers["mcp-session-id"] = r.headers["mcp-session-id"]
+    if notify or not r.text.strip():
+        return None
+    if "text/event-stream" in r.headers.get("content-type", ""):
+        res = None
+        for line in r.text.splitlines():
+            if line.startswith("data:"):
+                try:
+                    j = json.loads(line[5:].strip())
+                except ValueError:
+                    continue
+                if j.get("id") == msg["id"]:
+                    res = j
+        j = res or {}
+    else:
+        j = r.json()
+    if j.get("error"):
+        raise RuntimeError(f"mcp {method}: {json.dumps(j['error'])[:300]}")
+    return j.get("result")
 
 
 def pick_auth():
-    """La clave de proyecto va en x-api-key; la de usuario, en x-user-api-key."""
-    for h in ("x-api-key", "x-user-api-key"):
-        S.headers.pop("x-api-key", None); S.headers.pop("x-user-api-key", None)
-        S.headers[h] = KEY
-        r = S.get(API + "/connected_accounts", params={"toolkit_slugs": "instagram", "limit": 1}, timeout=60)
-        print("auth", h, "->", r.status_code)
-        if r.status_code < 400:
-            return
-    sys.exit("Composio rechaza la clave (401). Revisa que sea la API key del proyecto donde está conectada " + USERNAME
-             + f" (largo recibido: {len(KEY)} caracteres, empieza con '{KEY[:3]}').")
+    _rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
+                        "clientInfo": {"name": "paz-bot", "version": "1.0"}})
+    _rpc("notifications/initialized", notify=True)
+    print("MCP conectado")
 
 
 def proxy(method, endpoint, body=None, query=None, account=None):
-    payload = {"endpoint": endpoint, "method": method, "connected_account_id": account or ACCOUNT}
+    args = {"toolkit_slug": "instagram", "endpoint": endpoint, "method": method}
     if body is not None:
-        payload["body"] = body
+        args["body"] = body
     if query:
-        payload["parameters"] = [{"name": k, "value": str(v), "type": "query"} for k, v in query.items()]
-    r = S.post(API + "/tools/execute/proxy", json=payload, timeout=60)
-    if r.status_code >= 400:
-        raise RuntimeError(f"proxy {r.status_code}: {r.text[:400]}")
-    j = r.json()
-    st = j.get("status") or 200
+        args["parameters"] = [{"name": k, "value": str(v), "type": "query"} for k, v in query.items()]
+    res = _rpc("tools/call", {"name": "COMPOSIO_PROXY_EXECUTE", "arguments": args}) or {}
+    txt = "".join(c.get("text", "") for c in res.get("content", []) if c.get("type") == "text")
+    try:
+        j = json.loads(txt)
+    except ValueError:
+        raise RuntimeError(f"respuesta rara de {endpoint}: {txt[:300]}")
+    if not j.get("successful", True) and not j.get("data"):
+        raise RuntimeError(f"proxy {endpoint}: {str(j.get('error'))[:300]}")
+    d = j.get("data") or {}
+    st = d.get("status") or 200
     if st >= 400:
-        raise RuntimeError(f"graph {st} {endpoint}: {json.dumps(j.get('data'))[:400]}")
-    return j.get("data") or {}
+        raise RuntimeError(f"graph {st} {endpoint}: {json.dumps(d.get('data'))[:400]}")
+    return d.get("data") or {}
 
 
 def find_account(st):
-    if st and st.get("account"):
-        return st["account"]
-    r = S.get(API + "/connected_accounts", params={"toolkit_slugs": "instagram", "statuses": "ACTIVE", "limit": 50}, timeout=60)
-    r.raise_for_status()
-    for it in r.json().get("items", []):
-        try:
-            me = proxy("GET", "/me", query={"fields": "username"}, account=it["id"])
-            if me.get("username") == USERNAME:
-                return it["id"]
-        except Exception as e:  # cuenta de otra app o vencida
-            print("cuenta", it["id"][:8], "no sirve:", str(e)[:120])
-    sys.exit(f"No encontré la cuenta {USERNAME} en Composio")
+    """Seguridad: la conexión de Instagram activa TIENE que ser oxitocinafx2.0; si no, no se manda nada."""
+    me = proxy("GET", "/me", query={"fields": "username"})
+    if me.get("username") != USERNAME:
+        sys.exit(f"La cuenta de Instagram activa en Composio es {me.get('username')}, no {USERNAME}. No mando nada.")
+    return "instagram:" + str(me.get("id"))
 
 
 # ---------- envíos ----------
@@ -204,7 +232,7 @@ def start_flow(st, uid, how):
 
 def handle_comments(st, baseline):
     data = proxy("GET", "/me/media", query={
-        "since": NOW - 7 * 24 * H, "limit": 40,
+        "since": NOW - 7 * 24 * H, "limit": 25,
         "fields": "id,timestamp,comments.limit(50){id,text,timestamp,from,username}"})
     for media in data.get("data", []):
         for c in (media.get("comments") or {}).get("data", []):
@@ -232,7 +260,7 @@ def handle_comments(st, baseline):
 
 def handle_dms(st, baseline):
     data = proxy("GET", "/me/conversations", query={
-        "platform": "instagram", "limit": 25,
+        "platform": "instagram", "limit": 15,
         "fields": "id,updated_time,messages.limit(8){id,from,message,created_time,story}"})
     for conv in data.get("data", []):
         if iso(conv.get("updated_time", "1970-01-01T00:00:00")) < st["last_run"] - 2 * H and not baseline:
