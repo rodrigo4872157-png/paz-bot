@@ -144,14 +144,13 @@ def _rpc(method, params=None, notify=False):
     return j.get("result")
 
 
-def pick_auth():
+def _mcp_init():
     _rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
                         "clientInfo": {"name": "paz-bot", "version": "1.0"}})
     _rpc("notifications/initialized", notify=True)
-    print("MCP conectado")
 
 
-def proxy(method, endpoint, body=None, query=None, account=None):
+def _mcp_proxy(method, endpoint, body=None, query=None):
     args = {"toolkit_slug": "instagram", "endpoint": endpoint, "method": method}
     if body is not None:
         args["body"] = body
@@ -170,6 +169,53 @@ def proxy(method, endpoint, body=None, query=None, account=None):
     if st >= 400:
         raise RuntimeError(f"graph {st} {endpoint}: {json.dumps(d.get('data'))[:400]}")
     return d.get("data") or {}
+
+# ---------- Composio REST (clave de proyecto ak_) ----------
+MODE = "mcp" if KEY.startswith("ck_") else "rest"
+API = "https://backend.composio.dev/api/v3.1"
+_RID = [None]
+
+
+def _rest_init():
+    S.headers.pop("x-consumer-api-key", None)
+    S.headers["x-api-key"] = KEY
+    r = S.get(API + "/connected_accounts", params={"toolkit_slugs": "instagram", "statuses": "ACTIVE", "limit": 50}, timeout=60)
+    if r.status_code in (401, 403):
+        sys.exit(f"Composio rechaza la clave ({r.status_code}). Largo recibido: {len(KEY)}, empieza con '{KEY[:3]}'.")
+    r.raise_for_status()
+    for it in r.json().get("items", []):
+        _RID[0] = it["id"]
+        try:
+            if _rest_proxy("GET", "/me", query={"fields": "username"}).get("username") == USERNAME:
+                return
+        except Exception as e:
+            print("cuenta", it["id"][:8], "no sirve:", str(e)[:120])
+    sys.exit(f"No encontré la cuenta {USERNAME} en ese proyecto de Composio")
+
+
+def _rest_proxy(method, endpoint, body=None, query=None):
+    payload = {"endpoint": endpoint, "method": method, "connected_account_id": _RID[0]}
+    if body is not None:
+        payload["body"] = body
+    if query:
+        payload["parameters"] = [{"name": k, "value": str(v), "type": "query"} for k, v in query.items()]
+    r = S.post(API + "/tools/execute/proxy", json=payload, timeout=60)
+    if r.status_code >= 400:
+        raise RuntimeError(f"proxy {r.status_code}: {r.text[:400]}")
+    j = r.json()
+    st = j.get("status") or 200
+    if st >= 400:
+        raise RuntimeError(f"graph {st} {endpoint}: {json.dumps(j.get('data'))[:400]}")
+    return j.get("data") or {}
+
+
+def pick_auth():
+    (_mcp_init if MODE == "mcp" else _rest_init)()
+    print("Composio conectado por", MODE)
+
+
+def proxy(method, endpoint, body=None, query=None, account=None):
+    return (_mcp_proxy if MODE == "mcp" else _rest_proxy)(method, endpoint, body, query)
 
 
 def find_account(st):
